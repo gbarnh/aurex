@@ -1,15 +1,24 @@
 package main
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
 	"net/http"
 	"regexp"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/gorilla/websocket"
@@ -65,17 +74,169 @@ func (s *Server) Routes() http.Handler {
 	return r
 }
 
-func (s *Server) authMiddleware(next http.Handler) http.Handler {
-	if !s.cfg.Auth {
-		return next
+// sessionCookieName is the cookie set after a successful basic-auth so
+// subsequent requests skip the WWW-Authenticate prompt. iOS Safari drops
+// basic-auth cache aggressively (every app switch); this cookie outlives
+// that and keeps the PWA usable.
+const sessionCookieName = "aurex_session"
+
+// sessionTTL is how long the session cookie persists. Long enough to feel
+// "stay signed in" but short enough that a stolen device session expires
+// on its own. Each successful request refreshes it.
+const sessionTTL = 30 * 24 * time.Hour
+
+// sessionSecret is the HMAC key for signed session cookies. Initialized
+// by InitSessionSecret() from main — persisted to disk so process restarts
+// don't invalidate every logged-in device.
+//
+// To force-kick every session (e.g. after a suspected compromise), delete
+// the on-disk secret file and restart aurex. A fresh key will be generated
+// and every old cookie will fail HMAC verification.
+var sessionSecret []byte
+
+var sessionMu sync.RWMutex
+
+// InitSessionSecret loads the HMAC secret from path, generating + persisting
+// a new 32-byte key if the file is missing or unreadable. Called from main()
+// after config load. Safe to call only once at startup.
+//
+// Persistence is best-effort: if the write fails (read-only fs, permissions),
+// aurex still boots with the in-memory key, but the secret won't survive
+// the next restart. We log a warning in that case so it's visible.
+func InitSessionSecret(path string) error {
+	if path == "" {
+		// Caller didn't configure a path — fall back to ephemeral (old
+		// behavior). Still works, just kicks everyone on restart.
+		b := make([]byte, 32)
+		if _, err := rand.Read(b); err != nil {
+			return fmt.Errorf("crypto/rand: %w", err)
+		}
+		sessionMu.Lock()
+		sessionSecret = b
+		sessionMu.Unlock()
+		return nil
 	}
+
+	if data, err := os.ReadFile(path); err == nil && len(data) == 32 {
+		sessionMu.Lock()
+		sessionSecret = data
+		sessionMu.Unlock()
+		return nil
+	}
+
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Errorf("crypto/rand: %w", err)
+	}
+	sessionMu.Lock()
+	sessionSecret = b
+	sessionMu.Unlock()
+
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			log.Printf("aurex: session-secret mkdir %s: %v (sessions won't survive restart)", dir, err)
+			return nil
+		}
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		log.Printf("aurex: failed to persist session-secret to %s: %v (sessions won't survive restart)", path, err)
+		return nil
+	}
+	log.Printf("aurex: session-secret persisted to %s", path)
+	return nil
+}
+
+// signSession returns a base64url(payload "|" hmac(payload)) where payload
+// is "<username>|<expiry-unix-seconds>". Constant-time on verify.
+func signSession(username string) string {
+	exp := time.Now().Add(sessionTTL).Unix()
+	payload := fmt.Sprintf("%s|%d", username, exp)
+	sessionMu.RLock()
+	mac := hmac.New(sha256.New, sessionSecret)
+	sessionMu.RUnlock()
+	mac.Write([]byte(payload))
+	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func verifySession(token, expectedUser string) bool {
+	parts := strings.SplitN(token, ".", 2)
+	if len(parts) != 2 {
+		return false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return false
+	}
+	want, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false
+	}
+	sessionMu.RLock()
+	mac := hmac.New(sha256.New, sessionSecret)
+	sessionMu.RUnlock()
+	mac.Write(payload)
+	if !hmac.Equal(want, mac.Sum(nil)) {
+		return false
+	}
+	pieces := strings.SplitN(string(payload), "|", 2)
+	if len(pieces) != 2 {
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(pieces[0]), []byte(expectedUser)) != 1 {
+		return false
+	}
+	exp, err := strconv.ParseInt(pieces[1], 10, 64)
+	if err != nil || time.Now().Unix() > exp {
+		return false
+	}
+	return true
+}
+
+// setSessionCookie writes the HMAC'd session cookie. HttpOnly so JS can't
+// see it; Secure so it only flows over TLS; SameSite=Lax so it survives
+// normal same-site navigation.
+func setSessionCookie(w http.ResponseWriter, username string, https bool) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    signSession(username),
+		Path:     "/",
+		Expires:  time.Now().Add(sessionTTL),
+		MaxAge:   int(sessionTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   https,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// authPass is the shared check used by both the HTTP API middleware and
+// the WS upgrade handler. Returns true if the request is authenticated
+// via either a valid session cookie OR valid basic auth credentials.
+// In the basic-auth-success case it also issues a session cookie so the
+// next navigation doesn't re-prompt.
+func (s *Server) authPass(w http.ResponseWriter, r *http.Request) bool {
+	if !s.cfg.Auth {
+		return true
+	}
+	if c, err := r.Cookie(sessionCookieName); err == nil && verifySession(c.Value, s.cfg.Username) {
+		// Rolling refresh — extends the expiry on every authenticated hit.
+		setSessionCookie(w, s.cfg.Username, r.TLS != nil)
+		return true
+	}
+	u, p, ok := r.BasicAuth()
+	if !ok ||
+		subtle.ConstantTimeCompare([]byte(u), []byte(s.cfg.Username)) != 1 ||
+		subtle.ConstantTimeCompare([]byte(p), []byte(s.cfg.Password)) != 1 {
+		w.Header().Set("WWW-Authenticate", `Basic realm="aurex"`)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return false
+	}
+	setSessionCookie(w, s.cfg.Username, r.TLS != nil)
+	return true
+}
+
+func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		u, p, ok := r.BasicAuth()
-		if !ok ||
-			subtle.ConstantTimeCompare([]byte(u), []byte(s.cfg.Username)) != 1 ||
-			subtle.ConstantTimeCompare([]byte(p), []byte(s.cfg.Password)) != 1 {
-			w.Header().Set("WWW-Authenticate", `Basic realm="aurex"`)
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if !s.authPass(w, r) {
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -83,16 +244,8 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Server) authWS(h http.HandlerFunc) http.HandlerFunc {
-	if !s.cfg.Auth {
-		return h
-	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		u, p, ok := r.BasicAuth()
-		if !ok ||
-			subtle.ConstantTimeCompare([]byte(u), []byte(s.cfg.Username)) != 1 ||
-			subtle.ConstantTimeCompare([]byte(p), []byte(s.cfg.Password)) != 1 {
-			w.Header().Set("WWW-Authenticate", `Basic realm="aurex"`)
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if !s.authPass(w, r) {
 			return
 		}
 		h(w, r)
