@@ -73,6 +73,15 @@ export default function Terminal({ onReady, onInput, onResize }) {
   const mirrorRef = useRef(null);
   const lastSentRef = useRef('');
   const [isTouch, setIsTouch] = useState(false);
+  // Touch-scroll accumulator state lifted to refs so both the container and
+  // the mirror (when armed) can drive term.scrollLines from a shared bucket.
+  // Refs survive Terminal re-mounts (component instance) and React renders
+  // without re-binding listeners. The handlers themselves read term out of
+  // termRef.current so they're robust against ghostty init ordering.
+  const touchStartYRef = useRef(null);
+  const touchStartXRef = useRef(null);
+  const touchAccumRef = useRef(0);
+  const touchMovedTotalRef = useRef(0);
   // Soft-keyboard "armed" flag. When false, the mirror renders with
   // inputMode="none" and readOnly, so iOS / Android refuse to show the soft
   // keyboard even if focus is restored to the mirror by an OS-level auto-
@@ -89,6 +98,44 @@ export default function Terminal({ onReady, onInput, onResize }) {
     const touch = ('ontouchstart' in window) || (navigator.maxTouchPoints || 0) > 0;
     setIsTouch(touch);
   }, []);
+
+  // Bind the touch handlers to the hidden mirror textarea once it's in the
+  // DOM. Separate from the ghostty-init effect because:
+  //   * Ghostty.load() is cached as a module-level singleton; on Terminal
+  //     remount (e.g., user navigates Ideas → terminal → Ideas → terminal)
+  //     it resolves in a microtask BEFORE React commits the isTouch state
+  //     update on the new mount. So binding inside .then() would see
+  //     mirrorRef.current === null and skip the binding silently.
+  //   * The mirror is rendered conditionally on isTouch. By keying this
+  //     effect on isTouch + the keyboard-armed state we re-bind whenever
+  //     either changes, and the mirror is guaranteed to be in the DOM by
+  //     the time React invokes the effect callback.
+  //
+  // The mirror only intercepts touchmove when it has `pointer-events: auto`
+  // (i.e., keyboard armed). When the keyboard is down, touchmove on the
+  // canvas hits the container's listeners instead — both surfaces drive
+  // the same accumulator refs so there's no double-fire.
+  useEffect(() => {
+    if (!isTouch) return undefined;
+    const mirror = mirrorRef.current;
+    const handlers = termRef.current?.__touchHandlers;
+    if (!mirror || !handlers) return undefined;
+    const { onTouchStart, onTouchMove, onTouchEnd } = handlers;
+    mirror.addEventListener('touchstart', onTouchStart, { passive: true });
+    mirror.addEventListener('touchmove', onTouchMove, { passive: false });
+    mirror.addEventListener('touchend', onTouchEnd);
+    mirror.addEventListener('touchcancel', onTouchEnd);
+    return () => {
+      mirror.removeEventListener('touchstart', onTouchStart);
+      mirror.removeEventListener('touchmove', onTouchMove);
+      mirror.removeEventListener('touchend', onTouchEnd);
+      mirror.removeEventListener('touchcancel', onTouchEnd);
+    };
+    // Re-bind whenever the keyboard arms — armMirror flips pointer-events
+    // on the mirror and that's the state where the mirror starts swallowing
+    // touchmove. The cleanup function correctly removes the previous
+    // listeners; React calls it before re-running the effect.
+  }, [isTouch, keyboardArmed]);
 
   const handleMirrorInput = (e) => {
     const ta = mirrorRef.current;
@@ -232,7 +279,13 @@ export default function Terminal({ onReady, onInput, onResize }) {
           fontFamily: 'JetBrains Mono, Fira Code, Menlo, ui-monospace, monospace',
           fontSize,
           cursorBlink: true,
-          scrollback: 50000,
+          // 100k lines of in-browser scrollback. xterm/ghostty stores
+          // these as JS strings on the heap; ~30 chars/line averages out
+          // to ~6 MB of browser memory which is fine on any device that
+          // can run Compose-for-Web. Pair this with the 256 MiB server-side
+          // ring buffer (see NewOutputBuffer in sessions.go) so a long
+          // reconnect replays into a buffer that can actually hold it.
+          scrollback: 100000,
         });
         const fit = new FitAddon();
         term.loadAddon(fit);
@@ -324,6 +377,26 @@ export default function Terminal({ onReady, onInput, onResize }) {
         // works, sometimes doesn't" bug). Bounce focus back to the mirror
         // whenever the host receives it.
         const host = containerRef.current;
+        let lastKeyAt = 0;
+        let lastKeyHadValue = false;
+        const onKeyDownCap = (e) => {
+          lastKeyAt = performance.now();
+          lastKeyHadValue = !!(e.key && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey);
+          // Intercept Cmd+V / Ctrl+V before ghostty's keymap sees them.
+          // ghostty-web 0.4 binds Meta+V (and Ctrl+V) to an internal action
+          // that emits a stray character ("o" in practice on macOS) — we need
+          // its keydown handler to never run for the paste shortcut. We
+          // stopImmediatePropagation (so ghostty's bubble-phase listener
+          // doesn't fire) but do NOT preventDefault, so the browser still
+          // dispatches its native 'paste' event for our handler below to
+          // route (text → beforeinput insertFromPaste, image → /api/paste/image).
+          if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+            const key = (e.key || '').toLowerCase();
+            if (key === 'v') {
+              e.stopImmediatePropagation();
+            }
+          }
+        };
         const onHostFocusIn = () => {
           const mirror = mirrorRef.current;
           if (!mirror) return;
@@ -384,25 +457,6 @@ export default function Terminal({ onReady, onInput, onResize }) {
         host.addEventListener('paste', onPaste, true);
         cleanups.push(() => host.removeEventListener('paste', onPaste, true));
 
-        // Intercept Cmd+V / Ctrl+V before ghostty's keymap sees them.
-        // ghostty-web 0.4 binds Meta+V (and Ctrl+V) to an internal action
-        // that emits a stray character ("o" in practice on macOS) — we need
-        // its keydown handler to never run for the paste shortcut. We
-        // stopImmediatePropagation (so ghostty's bubble-phase listener
-        // doesn't fire) but do NOT preventDefault, so the browser still
-        // dispatches its native 'paste' event for our handler above to
-        // route (text → beforeinput insertFromPaste, image → /api/paste/image).
-        const onKeyDownCapPaste = (e) => {
-          if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
-            const key = (e.key || '').toLowerCase();
-            if (key === 'v') {
-              e.stopImmediatePropagation();
-            }
-          }
-        };
-        host.addEventListener('keydown', onKeyDownCapPaste, true);
-        cleanups.push(() => host.removeEventListener('keydown', onKeyDownCapPaste, true));
-
         // Debounced fit — many resize bursts (orientation, keyboard, sidebar)
         // collapse to one PTY resize call. We always emit our current size via
         // onResize after fit, even if ghostty thinks the size didn't change —
@@ -446,20 +500,21 @@ export default function Terminal({ onReady, onInput, onResize }) {
         // canvas doesn't expose a DOM scroll target on its own, so we drive
         // scrollLines manually. Cell height estimated from fontSize × lineHeight
         // (no DOM grid to measure against, unlike the old xterm.js setup).
-        let touchStartY = null;
-        let touchStartX = null;
-        let touchAccum = 0;
-        let touchMovedTotal = 0;
+        // Accumulators live in component-scope refs (touchStartYRef etc.) so
+        // both the container and the mirror surface (when armed) drive the
+        // same scroll bucket — see the separate useEffect below that binds
+        // the mirror handlers after isTouch flips and the textarea is in DOM.
         const cellHeight = fontSize * 1.2;
+        termRef.current = term;
         const onTouchStart = (e) => {
           if (e.touches.length !== 1) return;
-          touchStartY = e.touches[0].clientY;
-          touchStartX = e.touches[0].clientX;
-          touchAccum = 0;
-          touchMovedTotal = 0;
+          touchStartYRef.current = e.touches[0].clientY;
+          touchStartXRef.current = e.touches[0].clientX;
+          touchAccumRef.current = 0;
+          touchMovedTotalRef.current = 0;
         };
         const onTouchMove = (e) => {
-          if (touchStartY === null || e.touches.length !== 1) return;
+          if (touchStartYRef.current === null || e.touches.length !== 1) return;
           // Claim the gesture so iOS Safari can't interpret a vertical drag
           // as a page-scroll once ghostty's scrollback hits its edge. Without
           // this, dragging down past the bottom of the buffer let iOS pan
@@ -469,14 +524,14 @@ export default function Terminal({ onReady, onInput, onResize }) {
           if (e.cancelable) e.preventDefault();
           const y = e.touches[0].clientY;
           const x = e.touches[0].clientX;
-          touchMovedTotal += Math.abs(y - touchStartY) + Math.abs(x - (touchStartX ?? x));
-          touchAccum += touchStartY - y; // finger up = positive accum = scroll forward
-          touchStartY = y;
-          touchStartX = x;
-          const steps = Math.trunc(touchAccum / cellHeight);
+          touchMovedTotalRef.current += Math.abs(y - touchStartYRef.current) + Math.abs(x - (touchStartXRef.current ?? x));
+          touchAccumRef.current += touchStartYRef.current - y; // finger up = positive accum = scroll forward
+          touchStartYRef.current = y;
+          touchStartXRef.current = x;
+          const steps = Math.trunc(touchAccumRef.current / cellHeight);
           if (steps === 0) return;
           try { term.scrollLines(steps); } catch {}
-          touchAccum -= steps * cellHeight;
+          touchAccumRef.current -= steps * cellHeight;
           // After the scroll, update follow mode based on where we landed.
           // onScroll handles this too, but updating eagerly here avoids a
           // one-frame flicker of the chip during a quick flick.
@@ -484,16 +539,38 @@ export default function Terminal({ onReady, onInput, onResize }) {
           if (atBottom !== followRef.current) setFollow(atBottom);
         };
         const onTouchEnd = () => {
-          // Tap and drag end the same way: just reset accumulators. The soft
-          // keyboard is opened/closed explicitly via the toolbar's keyboard
-          // toggle button — tapping the terminal area is never a reason to
-          // pop the keyboard up. Users found the auto-focus disruptive when
-          // they were just reading scrollback or following an agent's stream.
-          touchStartY = null;
-          touchStartX = null;
-          touchAccum = 0;
-          touchMovedTotal = 0;
+          // A clean tap (no significant finger travel) arms the keyboard so
+          // users don't have to hunt for the toolbar's ⌨️ button. Any
+          // scroll / flick registers far more than 8 px of accumulated
+          // movement and is excluded. Only acts when the keyboard is
+          // currently down — reopening on every tap-while-typing would be
+          // disruptive (the original reason auto-focus was removed).
+          if (
+            touchStartYRef.current !== null &&
+            touchMovedTotalRef.current < 8 &&
+            !keyboardArmedRef.current &&
+            mirrorRef.current
+          ) {
+            // Must run synchronously inside the touchend handler so iOS
+            // attributes the focus() call to the active user gesture.
+            try {
+              armMirror(mirrorRef.current);
+              armMirror(term.textarea);
+              armHost(containerRef.current);
+              mirrorRef.current.focus({ preventScroll: true });
+              keyboardArmedRef.current = true;
+              setKeyboardArmed(true);
+            } catch {}
+          }
+          touchStartYRef.current = null;
+          touchStartXRef.current = null;
+          touchAccumRef.current = 0;
+          touchMovedTotalRef.current = 0;
         };
+        // Expose the handlers + helpers via termRef so the separate
+        // mirror-binding useEffect (below) can wire them up after the
+        // mirror is in the DOM, on every (re)mount of Terminal.
+        termRef.current.__touchHandlers = { onTouchStart, onTouchMove, onTouchEnd };
         containerRef.current.addEventListener('touchstart', onTouchStart, { passive: true });
         // touchmove must be non-passive so onTouchMove can call preventDefault
         // and claim the gesture (see comment in the handler).
@@ -506,40 +583,68 @@ export default function Terminal({ onReady, onInput, onResize }) {
           containerRef.current?.removeEventListener('touchend', onTouchEnd);
           containerRef.current?.removeEventListener('touchcancel', onTouchEnd);
         });
+        // (Mirror touch-handler binding now lives in a separate useEffect
+        // keyed on `isTouch` — see below. Doing it here was unreliable on
+        // remount because the cached ghostty load promise resolved before
+        // the mirror was rendered after the isTouch state committed.)
 
-        // Focus the actual textarea ghostty places inside the host. On mobile,
-        // term.focus() alone can fail to open the soft keyboard because the
-        // browser requires the focus to land on a real input element from a
-        // user gesture — direct .focus() on the textarea reliably triggers it.
-        // armNode / disarmNode toggle the inputmode/readonly attributes on a
-        // single element imperatively. We need these to fire INSIDE the user-
-        // gesture event handler (a click on the ⌨️ button), not on the next
-        // React render — iOS only honours a focus() call as a "show keyboard"
-        // request when the input is editable at the moment the call happens,
-        // AND the call is still within the active user gesture. A scheduled
-        // setState + RAF would miss both windows.
-        const armNode = (n) => {
+        // armMirror / disarmMirror set up the mirror so iOS will (or won't)
+        // show the soft keyboard when it's focused. iOS's "show keyboard"
+        // heuristic only fires when ALL of these are true at the moment of
+        // focus():
+        //   * editable: not [disabled] and not [readonly]
+        //   * has a usable inputmode (not "none")
+        //   * pointer-events on the element are interactive (NOT "none")
+        //   * caret is visible (caret-color not transparent)
+        //   * call is inside an active user gesture
+        // The mirror is normally `pointer-events: none` + transparent caret
+        // so it doesn't intercept touch and stays invisible. We flip both
+        // when arming so iOS treats it as a real focus target.
+        const armMirror = (n) => {
           if (!n) return;
           try {
             n.removeAttribute('readonly');
             n.setAttribute('inputmode', 'text');
+            n.style.pointerEvents = 'auto';
+            n.style.caretColor = 'transparent'; // still hide the caret visually
+            // but keep readonly off + inputmode=text so the keyboard shows
           } catch {}
         };
-        const disarmNode = (n) => {
+        const disarmMirror = (n) => {
           if (!n) return;
           try {
             n.setAttribute('readonly', '');
             n.setAttribute('inputmode', 'none');
+            n.style.pointerEvents = 'none';
           } catch {}
         };
-        // Apply initial disarmed state to ghostty's own textarea — the JSX
-        // already does this for our mirror via inputMode/readOnly props.
-        // ghostty creates its textarea inside its own host, so we have to do
-        // it imperatively. Without this, iOS focuses ghostty's textarea on
-        // touchstart (during a scroll, even) and pops the keyboard.
+        // armHost / disarmHost gate ghostty's own host element. ghostty makes
+        // the host `contenteditable=true` + `tabindex=0` so its WASM input
+        // pipeline can receive keystrokes. iOS treats that as an editable
+        // surface and will focus it on touchstart (even during a scroll
+        // gesture), which pops the keyboard. Turning contenteditable off
+        // when the user hasn't asked for the keyboard prevents that.
+        const armHost = (host) => {
+          if (!host) return;
+          try {
+            host.setAttribute('contenteditable', 'true');
+            host.setAttribute('tabindex', '0');
+          } catch {}
+        };
+        const disarmHost = (host) => {
+          if (!host) return;
+          try {
+            host.setAttribute('contenteditable', 'false');
+            host.setAttribute('tabindex', '-1');
+          } catch {}
+        };
+
+        // Initial disarmed state for ghostty's own surfaces. The mirror's
+        // JSX already starts with inputMode="none" + readOnly via React.
         const ghosttyTextarea = term.textarea
           || containerRef.current?.querySelector('textarea');
-        disarmNode(ghosttyTextarea);
+        disarmMirror(ghosttyTextarea);
+        disarmHost(containerRef.current);
 
         const focusTerm = () => {
           if (!mirrorRef.current) {
@@ -549,18 +654,11 @@ export default function Terminal({ onReady, onInput, onResize }) {
             else term.focus();
             return;
           }
-          // Touch path. Order matters and EVERYTHING must run synchronously
-          // inside the click handler so iOS counts the focus() as part of
-          // the active user gesture.
-          //
-          // 1. Imperatively clear inputmode=none / readonly so the element is
-          //    editable at the moment of focus(). React's JSX-controlled
-          //    attributes catch up on the next render — same values, no flicker.
-          // 2. Focus the mirror — iOS shows the keyboard.
-          // 3. Update React state so other render paths (toolbar gating, etc)
-          //    see the armed flag.
-          armNode(mirrorRef.current);
-          armNode(term.textarea);
+          // Touch path — must run ENTIRELY synchronously inside the click
+          // handler so iOS counts focus() as inside the active user gesture.
+          armMirror(mirrorRef.current);
+          armMirror(term.textarea);
+          armHost(containerRef.current);
           try { mirrorRef.current.focus({ preventScroll: true }); } catch {
             try { mirrorRef.current.focus(); } catch {}
           }
@@ -568,13 +666,14 @@ export default function Terminal({ onReady, onInput, onResize }) {
           setKeyboardArmed(true);
         };
         const blurTerm = () => {
-          // Mirror order: disarm FIRST so the keyboard goes down immediately
-          // (an editable input loses keyboard on attribute change), then
-          // blur every node iOS might be holding focus on.
           keyboardArmedRef.current = false;
           setKeyboardArmed(false);
-          disarmNode(mirrorRef.current);
-          disarmNode(term.textarea);
+          // Disarm everything iOS could use as a back door BEFORE blurring,
+          // so even if iOS tries to restore focus to ghostty's host on the
+          // next touchstart, it sees `contenteditable=false` and stops.
+          disarmMirror(mirrorRef.current);
+          disarmMirror(term.textarea);
+          disarmHost(containerRef.current);
           try { mirrorRef.current?.blur(); } catch {}
           try { if (term.textarea && typeof term.textarea.blur === 'function') term.textarea.blur(); } catch {}
           try {
