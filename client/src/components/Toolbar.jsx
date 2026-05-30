@@ -29,10 +29,9 @@ function ctrlOf(ch) {
  * ESC/TAB/arrows/CTRL natively, but Cmd+V can't transport clipboard images
  * so PASTE is still useful for screenshots).
  *
- * The rightmost button (when `onToggleKeyboard` is passed) is a keyboard
- * toggle (⌨) that explicitly opens or dismisses the soft keyboard. Tapping
- * the terminal area no longer auto-focuses the mirror, so the toggle is the
- * user's only path to typing on mobile.
+ * The rightmost button on mobile is a keyboard toggle (⌨️) that explicitly
+ * opens or dismisses the soft keyboard. Tapping the terminal area no longer
+ * auto-focuses the mirror, so the toggle is the user's only path to typing.
  */
 export default function Toolbar({ onSendKey, onCtrlArm, ctrlArmed, onToggleKeyboard, desktop = false }) {
   const [pressed, setPressed] = useState(null);
@@ -49,11 +48,16 @@ export default function Toolbar({ onSendKey, onCtrlArm, ctrlArmed, onToggleKeybo
   };
 
   const handleKeyboardToggle = () => {
+    // Call the parent FIRST, before any state mutation, so the chain to the
+    // mirror's focus() stays inside iOS's "trusted user gesture" window —
+    // setPressed (and its setTimeout) would otherwise enqueue React work
+    // that can split the synchronous attribution and silently no-op the
+    // keyboard pop.
+    onToggleKeyboard?.();
     // Briefly flash the button so the user knows the tap registered, even
     // when the keyboard takes a moment to animate in/out.
     setPressed('KBD');
     setTimeout(() => setPressed(null), 80);
-    onToggleKeyboard?.();
   };
 
   const noFocusSteal = (e) => e.preventDefault();

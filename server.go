@@ -1,41 +1,94 @@
 package main
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/gorilla/websocket"
 )
 
 type Server struct {
-	cfg      *Config
-	store    *SessionStore
-	push     *PushManager
-	frontend fs.FS // embedded React build (may be nil if not embedded yet)
-	upgrader websocket.Upgrader
+	cfg        *Config
+	store      *SessionStore
+	push       *PushManager
+	ideas      *IdeasManager
+	beads      *BeadsManager
+	agents     *AgentsManager
+	gc         *gcProxy
+	connectors *ConnectorsManager
+	frontend   fs.FS // embedded React build (may be nil if not embedded yet)
+	upgrader   websocket.Upgrader
 }
 
-func NewServer(cfg *Config, store *SessionStore, push *PushManager, frontend fs.FS) *Server {
-	return &Server{
-		cfg:      cfg,
-		store:    store,
-		push:     push,
-		frontend: frontend,
-		upgrader: websocket.Upgrader{
-			ReadBufferSize:  4096,
-			WriteBufferSize: 4096,
-			// Local-network tool — we don't enforce origin.
-			CheckOrigin: func(r *http.Request) bool { return true },
-		},
+func NewServer(cfg *Config, store *SessionStore, push *PushManager, ideas *IdeasManager, beads *BeadsManager, agents *AgentsManager, gc *gcProxy, connectors *ConnectorsManager, frontend fs.FS) *Server {
+	s := &Server{
+		cfg:        cfg,
+		store:      store,
+		push:       push,
+		ideas:      ideas,
+		beads:      beads,
+		agents:     agents,
+		gc:         gc,
+		connectors: connectors,
+		frontend:   frontend,
 	}
+	s.upgrader = websocket.Upgrader{
+		ReadBufferSize:  4096,
+		WriteBufferSize: 4096,
+		CheckOrigin:     s.checkWSOrigin,
+	}
+	return s
+}
+
+// checkWSOrigin enforces same-host or allowlisted-host on WebSocket upgrades.
+// Default policy: the request's Origin header host must equal its Host header
+// host (the browser served the page from the same place it's now WS-ing to).
+// This blocks DNS-rebinding and cross-origin WS hijack from a malicious tab
+// on a tailnet device, which the Tailscale network boundary alone does NOT
+// prevent.
+//
+// If Origin is missing, we reject. Non-browser clients (curl, wscat) can
+// supply an Origin header explicitly — that's a deliberate choice to require
+// callers to opt into the trust boundary instead of getting it for free.
+//
+// cfg.AllowedOrigins, when non-empty, replaces the same-host rule with an
+// exact-match allowlist of `scheme://host[:port]` URLs.
+func (s *Server) checkWSOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if len(s.cfg.AllowedOrigins) > 0 {
+		for _, allowed := range s.cfg.AllowedOrigins {
+			if strings.EqualFold(strings.TrimRight(allowed, "/"), strings.TrimRight(origin, "/")) {
+				return true
+			}
+		}
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
 }
 
 func (s *Server) Routes() http.Handler {
@@ -54,10 +107,49 @@ func (s *Server) Routes() http.Handler {
 		r.Post("/push/subscribe", s.handleSubscribe)
 		r.Post("/push/test", s.handlePushTest)
 		r.Post("/paste/image", s.pasteHandler)
+		if s.ideas != nil {
+			s.ideas.RegisterRoutes(r)
+		}
+		if s.beads != nil {
+			s.beads.RegisterRoutes(r)
+		}
+		if s.agents != nil {
+			s.agents.RegisterRoutes(r)
+		}
+		if s.connectors != nil {
+			s.connectors.RegisterRoutes(r)
+		}
+		// Paperclip persona surface — list the 10 named agents and wake any
+		// one of them on demand. No prerequisite manager; relies on the
+		// /tmp/pcp-token file + env-configurable Paperclip URL. Always
+		// registered; the handlers themselves emit 503 if the token is
+		// missing.
+		RegisterPaperclipAgentRoutes(r)
+		// Hubspace watering surface — proxies to the local Python sidecar
+		// daemon. Always registered; handlers emit 503 if the sidecar token
+		// is missing (i.e. the sidecar isn't running).
+		RegisterHubspaceRoutes(r)
 	})
 
 	// Hook endpoint is intentionally NOT behind auth — it gates on localhost instead.
 	r.Post("/api/hook/aura", hookAuraHandler(s.store, s.push))
+
+	// Gas City reverse proxy: /gc/* serves the dashboard SPA (with HTML
+	// rewritten to use /gc-api as the API base), /gc-api/* forwards to the
+	// supervisor. Both routes are gated by the aurex session middleware so
+	// the dashboard is only reachable to authenticated tailnet clients.
+	if s.gc != nil {
+		r.Route("/gc", func(r chi.Router) {
+			r.Use(s.authMiddleware)
+			r.HandleFunc("/", s.proxyGcDashboard)
+			r.HandleFunc("/*", s.proxyGcDashboard)
+		})
+		r.Route("/gc-api", func(r chi.Router) {
+			r.Use(s.authMiddleware)
+			r.HandleFunc("/", s.proxyGcSupervisor)
+			r.HandleFunc("/*", s.proxyGcSupervisor)
+		})
+	}
 
 	// Embedded frontend last so /api/* and /ws/* take precedence.
 	r.Handle("/*", s.frontendHandler())
@@ -65,17 +157,169 @@ func (s *Server) Routes() http.Handler {
 	return r
 }
 
-func (s *Server) authMiddleware(next http.Handler) http.Handler {
-	if !s.cfg.Auth {
-		return next
+// sessionCookieName is the cookie set after a successful basic-auth so
+// subsequent requests skip the WWW-Authenticate prompt. iOS Safari drops
+// basic-auth cache aggressively (every app switch); this cookie outlives
+// that and keeps the PWA usable.
+const sessionCookieName = "aurex_session"
+
+// sessionTTL is how long the session cookie persists. Long enough to feel
+// "stay signed in" but short enough that a stolen device session expires
+// on its own. Each successful request refreshes it.
+const sessionTTL = 30 * 24 * time.Hour
+
+// sessionSecret is the HMAC key for signed session cookies. Initialized
+// by InitSessionSecret() from main — persisted to disk so process restarts
+// don't invalidate every logged-in device.
+//
+// To force-kick every session (e.g. after a suspected compromise), delete
+// the on-disk secret file and restart aurex. A fresh key will be generated
+// and every old cookie will fail HMAC verification.
+var sessionSecret []byte
+
+var sessionMu sync.RWMutex
+
+// InitSessionSecret loads the HMAC secret from path, generating + persisting
+// a new 32-byte key if the file is missing or unreadable. Called from main()
+// after config load. Safe to call only once at startup.
+//
+// Persistence is best-effort: if the write fails (read-only fs, permissions),
+// aurex still boots with the in-memory key, but the secret won't survive
+// the next restart. We log a warning in that case so it's visible.
+func InitSessionSecret(path string) error {
+	if path == "" {
+		// Caller didn't configure a path — fall back to ephemeral (old
+		// behavior). Still works, just kicks everyone on restart.
+		b := make([]byte, 32)
+		if _, err := rand.Read(b); err != nil {
+			return fmt.Errorf("crypto/rand: %w", err)
+		}
+		sessionMu.Lock()
+		sessionSecret = b
+		sessionMu.Unlock()
+		return nil
 	}
+
+	if data, err := os.ReadFile(path); err == nil && len(data) == 32 {
+		sessionMu.Lock()
+		sessionSecret = data
+		sessionMu.Unlock()
+		return nil
+	}
+
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Errorf("crypto/rand: %w", err)
+	}
+	sessionMu.Lock()
+	sessionSecret = b
+	sessionMu.Unlock()
+
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			log.Printf("aurex: session-secret mkdir %s: %v (sessions won't survive restart)", dir, err)
+			return nil
+		}
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		log.Printf("aurex: failed to persist session-secret to %s: %v (sessions won't survive restart)", path, err)
+		return nil
+	}
+	log.Printf("aurex: session-secret persisted to %s", path)
+	return nil
+}
+
+// signSession returns a base64url(payload "|" hmac(payload)) where payload
+// is "<username>|<expiry-unix-seconds>". Constant-time on verify.
+func signSession(username string) string {
+	exp := time.Now().Add(sessionTTL).Unix()
+	payload := fmt.Sprintf("%s|%d", username, exp)
+	sessionMu.RLock()
+	mac := hmac.New(sha256.New, sessionSecret)
+	sessionMu.RUnlock()
+	mac.Write([]byte(payload))
+	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func verifySession(token, expectedUser string) bool {
+	parts := strings.SplitN(token, ".", 2)
+	if len(parts) != 2 {
+		return false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return false
+	}
+	want, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false
+	}
+	sessionMu.RLock()
+	mac := hmac.New(sha256.New, sessionSecret)
+	sessionMu.RUnlock()
+	mac.Write(payload)
+	if !hmac.Equal(want, mac.Sum(nil)) {
+		return false
+	}
+	pieces := strings.SplitN(string(payload), "|", 2)
+	if len(pieces) != 2 {
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(pieces[0]), []byte(expectedUser)) != 1 {
+		return false
+	}
+	exp, err := strconv.ParseInt(pieces[1], 10, 64)
+	if err != nil || time.Now().Unix() > exp {
+		return false
+	}
+	return true
+}
+
+// setSessionCookie writes the HMAC'd session cookie. HttpOnly so JS can't
+// see it; Secure so it only flows over TLS; SameSite=Lax so it survives
+// normal same-site navigation.
+func setSessionCookie(w http.ResponseWriter, username string, https bool) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    signSession(username),
+		Path:     "/",
+		Expires:  time.Now().Add(sessionTTL),
+		MaxAge:   int(sessionTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   https,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// authPass is the shared check used by both the HTTP API middleware and
+// the WS upgrade handler. Returns true if the request is authenticated
+// via either a valid session cookie OR valid basic auth credentials.
+// In the basic-auth-success case it also issues a session cookie so the
+// next navigation doesn't re-prompt.
+func (s *Server) authPass(w http.ResponseWriter, r *http.Request) bool {
+	if !s.cfg.Auth {
+		return true
+	}
+	if c, err := r.Cookie(sessionCookieName); err == nil && verifySession(c.Value, s.cfg.Username) {
+		// Rolling refresh — extends the expiry on every authenticated hit.
+		setSessionCookie(w, s.cfg.Username, r.TLS != nil)
+		return true
+	}
+	u, p, ok := r.BasicAuth()
+	if !ok ||
+		subtle.ConstantTimeCompare([]byte(u), []byte(s.cfg.Username)) != 1 ||
+		subtle.ConstantTimeCompare([]byte(p), []byte(s.cfg.Password)) != 1 {
+		w.Header().Set("WWW-Authenticate", `Basic realm="aurex"`)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return false
+	}
+	setSessionCookie(w, s.cfg.Username, r.TLS != nil)
+	return true
+}
+
+func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		u, p, ok := r.BasicAuth()
-		if !ok ||
-			subtle.ConstantTimeCompare([]byte(u), []byte(s.cfg.Username)) != 1 ||
-			subtle.ConstantTimeCompare([]byte(p), []byte(s.cfg.Password)) != 1 {
-			w.Header().Set("WWW-Authenticate", `Basic realm="aurex"`)
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if !s.authPass(w, r) {
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -83,16 +327,8 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Server) authWS(h http.HandlerFunc) http.HandlerFunc {
-	if !s.cfg.Auth {
-		return h
-	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		u, p, ok := r.BasicAuth()
-		if !ok ||
-			subtle.ConstantTimeCompare([]byte(u), []byte(s.cfg.Username)) != 1 ||
-			subtle.ConstantTimeCompare([]byte(p), []byte(s.cfg.Password)) != 1 {
-			w.Header().Set("WWW-Authenticate", `Basic realm="aurex"`)
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if !s.authPass(w, r) {
 			return
 		}
 		h(w, r)

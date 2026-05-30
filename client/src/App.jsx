@@ -1,11 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Sidebar from './components/Sidebar.jsx';
 import Terminal from './components/Terminal.jsx';
 import Toolbar, { ctrlOf } from './components/Toolbar.jsx';
 import PushPanel from './components/PushPanel.jsx';
+import IdeasPage from './components/IdeasPage.jsx';
+import SettingsPage from './components/SettingsPage.jsx';
 import TranscriptPanel from './components/TranscriptPanel.jsx';
 import { useSession } from './hooks/useSession.js';
 import { usePush } from './hooks/usePush.js';
+
+// BeadsPage pulls in the bead list + SSE machinery; terminal-only users
+// shouldn't pay the parse/eval cost. Lazy keeps it out of the initial bundle.
+const BeadsPage = lazy(() => import('./components/BeadsPage.jsx'));
+const WateringPage = lazy(() => import('./components/WateringPage.jsx'));
 
 function getInitialSessionId() {
   const params = new URLSearchParams(window.location.search);
@@ -48,7 +55,44 @@ function useKeyboardInset() {
   }, []);
 }
 
+// useSurface picks between the terminal and the /ideas page based on the URL
+// path. We listen for popstate (back button) and patch the navigate helpers
+// to update the bar without a full reload — keeps the WS + push state intact
+// when the user toggles between surfaces.
+function useSurface() {
+  const compute = () => {
+    if (typeof window === 'undefined') return 'terminal';
+    const path = window.location.pathname;
+    if (path.startsWith('/ideas')) return 'ideas';
+    if (path.startsWith('/beads')) return 'beads';
+    if (path.startsWith('/watering')) return 'watering';
+    return 'terminal';
+  };
+  const [surface, setSurface] = useState(compute);
+  useEffect(() => {
+    const onPop = () => setSurface(compute());
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+  const navigate = useCallback((next) => {
+    const target =
+      next === 'ideas'
+        ? '/ideas'
+        : next === 'beads'
+          ? '/beads'
+          : next === 'watering'
+            ? '/watering'
+            : '/';
+    if (window.location.pathname !== target) {
+      window.history.pushState({}, '', target + window.location.search);
+    }
+    setSurface(next);
+  }, []);
+  return [surface, navigate];
+}
+
 export default function App() {
+  const [surface, navigate] = useSurface();
   const [sessions, setSessions] = useState([]);
   const [activeId, setActiveId] = useState(getInitialSessionId());
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -213,6 +257,42 @@ export default function App() {
     }
   }, []);
 
+  if (surface === 'ideas') {
+    return <IdeasPage onExit={() => navigate('terminal')} />;
+  }
+
+  if (surface === 'beads') {
+    return (
+      <Suspense
+        fallback={
+          <div className="flex h-full w-full items-center justify-center bg-bg text-sm text-zinc-500">
+            loading beads…
+          </div>
+        }
+      >
+        <BeadsPage onExit={() => navigate('terminal')} />
+      </Suspense>
+    );
+  }
+
+  if (surface === 'watering') {
+    return (
+      <Suspense
+        fallback={
+          <div className="flex h-full w-full items-center justify-center bg-bg text-sm text-zinc-500">
+            loading watering…
+          </div>
+        }
+      >
+        <WateringPage onExit={() => navigate('terminal')} />
+      </Suspense>
+    );
+  }
+
+  if (surface === 'settings') {
+    return <SettingsPage onExit={() => navigate('terminal')} />;
+  }
+
   return (
     <div className="flex h-full w-full overflow-hidden bg-bg text-zinc-100">
       <Sidebar
@@ -226,6 +306,10 @@ export default function App() {
         pushIsSecure={push.isSecure}
         connected={connected}
         onOpenPush={() => setPushPanelOpen(true)}
+        onOpenIdeas={() => navigate('ideas')}
+        onOpenBeads={() => navigate('beads')}
+        onOpenWatering={() => navigate('watering')}
+        onOpenSettings={() => navigate('settings')}
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
       />
@@ -248,6 +332,24 @@ export default function App() {
             </div>
           </div>
           <div className="flex items-center gap-2 text-xs">
+            <button
+              onClick={() => navigate('ideas')}
+              onMouseDown={(e) => e.preventDefault()}
+              onTouchStart={(e) => e.preventDefault()}
+              className="rounded-md border border-line bg-bg px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
+              title="Ideas inbox"
+            >
+              ideas
+            </button>
+            <button
+              onClick={() => navigate('beads')}
+              onMouseDown={(e) => e.preventDefault()}
+              onTouchStart={(e) => e.preventDefault()}
+              className="rounded-md border border-line bg-bg px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
+              title="Beads board"
+            >
+              beads
+            </button>
             <button
               onClick={() => setTranscriptOpen(true)}
               onMouseDown={(e) => e.preventDefault()}
